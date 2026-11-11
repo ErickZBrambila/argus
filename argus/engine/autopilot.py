@@ -332,7 +332,7 @@ class Autopilot:
 
                 _claude_client = _ant.Anthropic(api_key=anthropic_key, timeout=45.0)
                 _gemini_client = None
-                if gemini_key:
+                if gemini_key and self._cfg.gemini_enabled:
                     try:
                         from google import genai as _genai
                         _gemini_client = _genai.Client(api_key=gemini_key)
