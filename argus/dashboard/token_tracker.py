@@ -16,6 +16,7 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 # Claude Haiku 4.5 pricing (per token)
+# Update these if switching models: Sonnet 4.6 = $3.00/$15.00/$0.30; Haiku 4.5 = $0.80/$4.00/$0.08
 _CLAUDE_INPUT_COST  =  0.80 / 1_000_000
 _CLAUDE_OUTPUT_COST =  4.00 / 1_000_000
 _CLAUDE_CACHE_READ  =  0.08 / 1_000_000
