@@ -103,6 +103,11 @@ class Autopilot:
         self._last_ai_status: dict = {"claude": "gray", "gemini": "gray"}
         self._budget_alerted_pcts: set[int] = set()  # which thresholds (80, 95) already fired
         self._budget_alert_month: str = ""            # reset thresholds on new month
+
+        # Reauth backoff state — prevents notification spam on repeated auth failures
+        self._reauth_fail_count: int = 0
+        self._reauth_next_allowed: datetime.datetime = datetime.datetime.now(datetime.timezone.utc)
+        self._reauth_notified: bool = False  # only send one alert until auth recovers
         # Screener candidates: [{symbol, reason, category}] — refreshed daily at open
         self._screener_candidates: list[dict] = []
         self._screener_last_date: datetime.date = datetime.date.min
@@ -764,14 +769,27 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
         # Run once per scan. If the Robinhood token has expired, re-auth and alert.
         _first_live = next((a for a in self._accounts if not a.broker.paper), None)
         if _first_live and not _first_live.broker.session_alive():
+            _now = datetime.datetime.now(datetime.timezone.utc)
+            if _now < self._reauth_next_allowed:
+                return  # still in backoff window — skip scan silently
             ok = _first_live.broker.reauth()
             if not ok:
-                self._notifier.send(
-                    "Robinhood auth FAILED — trading halted",
-                    "Session expired and re-login failed. Restart Argus or check credentials.",
-                )
+                self._reauth_fail_count += 1
+                # Exponential backoff: 5m, 10m, 20m, 40m, capped at 60m
+                _backoff = min(60, 5 * (2 ** (self._reauth_fail_count - 1)))
+                self._reauth_next_allowed = _now + datetime.timedelta(minutes=_backoff)
+                if not self._reauth_notified:
+                    self._notifier.send(
+                        "Robinhood auth FAILED — trading halted",
+                        f"Session expired and re-login failed. Will retry in {_backoff}m. Restart Argus or check credentials.",
+                    )
+                    self._reauth_notified = True
+                logger.warning("Reauth failed (attempt %d) — backing off %dm", self._reauth_fail_count, _backoff)
                 return  # skip this scan entirely — no valid session
-            # Successful reauth: brief pause so the new HTTP session settles before data fetches
+            # Successful reauth: reset backoff state and brief pause
+            self._reauth_fail_count = 0
+            self._reauth_notified = False
+            self._reauth_next_allowed = datetime.datetime.now(datetime.timezone.utc)
             import time as _time
             _time.sleep(1.5)
 
