@@ -110,6 +110,8 @@ class Autopilot:
         # these only track which alerts were already sent during the current outage.
         self._reauth_notified: bool = False
         self._reauth_halt_notified: bool = False
+        # Borrowed Robinhood MCP token (extra market data): alert keys already sent.
+        self._mcp_alerted: set[str] = set()
         # Screener candidates: [{symbol, reason, category}] — refreshed daily at open
         self._screener_candidates: list[dict] = []
         self._screener_last_date: datetime.date = datetime.date.min
@@ -766,7 +768,43 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
         finally:
             _tick_timer.__exit__(None, None, None)
 
+    _MCP_EXPIRY_WARN_HOURS = 48
+
+    def _check_mcp_token(self) -> None:
+        """Alert before the borrowed Robinhood data token expires, and once if it stops working."""
+        try:
+            from argus.broker.robinhood_mcp import token_status
+            st = token_status()
+        except Exception as exc:
+            logger.debug("MCP token status check failed: %s", exc)
+            return
+        how_to = ("In Claude Code, run /mcp, select robinhood-trading and re-authenticate. "
+                  "Argus picks up the new token within 10 minutes; no restart needed.")
+        exp_key = str(st.get("expires_at_ms") or "")
+        if st["state"] == "ok":
+            # A token we haven't alerted on: forget alerts from the previous token/outage.
+            self._mcp_alerted = {k for k in self._mcp_alerted if k.endswith(exp_key)}
+            hours = st.get("hours_left")
+            key = f"expiring:{exp_key}"
+            if hours is not None and hours < self._MCP_EXPIRY_WARN_HOURS and key not in self._mcp_alerted:
+                self._notifier.send(
+                    f"Robinhood data login expires in {max(1, int(hours))}h",
+                    "Argus's extra market data (indicators, analyst ratings, financials) uses the "
+                    f"Robinhood login from Claude Code. {how_to}",
+                )
+                self._mcp_alerted.add(key)
+            return
+        key = f"down:{st['state']}:{exp_key}"
+        if not any(k.startswith("down:") for k in self._mcp_alerted):
+            self._notifier.send(
+                "Robinhood data login stopped working",
+                f"The borrowed Claude Code token is {st['state']}, so Argus is trading without "
+                f"indicators, analyst ratings and financials. {how_to}",
+            )
+        self._mcp_alerted.add(key)
+
     def _tick_inner(self) -> None:
+        self._check_mcp_token()
         # ── Session health check ─────────────────────────────────────────────
         # Run once per scan. If the Robinhood token has expired, re-auth and alert.
         _first_live = next((a for a in self._accounts if not a.broker.paper), None)

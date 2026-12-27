@@ -1,11 +1,14 @@
 """Lightweight client for the Robinhood MCP HTTP server.
 
-Reads the OAuth token stored by Claude Code in the macOS keychain and calls
-the MCP JSON-RPC endpoint directly, so Argus can pull official realized P&L
-without going through the Claude CLI.
+Borrows the OAuth token that Claude Code stores in the macOS keychain for its
+`robinhood-trading` connector and calls the MCP JSON-RPC endpoint directly.
 
-Token is read once and cached in memory; a failed refresh falls through
-gracefully rather than crashing the agent loop.
+Argus never renews this token itself. Robinhood does not document refresh or
+refresh-token rotation for external clients, and renewing here would likely
+invalidate Claude Code's stored copy. When the token expires, calls fail fast
+(no HTTP), one warning is logged, and Autopilot sends an alert asking the user
+to reconnect the Robinhood connector in Claude Code. The keychain is re-read
+periodically, so a reconnected token is picked up without restarting Argus.
 """
 
 from __future__ import annotations
@@ -16,9 +19,6 @@ import subprocess
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
-
-_ALLOWED_REFRESH_HOSTS = frozenset({"robinhood.com", "api.robinhood.com", "agent.robinhood.com"})
 
 import requests
 
@@ -26,10 +26,15 @@ logger = logging.getLogger(__name__)
 
 _MCP_URL = "https://agent.robinhood.com/mcp/trading"
 _KEYCHAIN_SERVICE = "Claude Code-credentials"
+_RELOAD_INTERVAL_S = 10 * 60      # how often to re-check the keychain while unusable
+_EXPIRY_MARGIN_MS = 2 * 60 * 1000  # treat a token this close to expiry as expired
 
-# In-memory token cache: {"access_token": str, "refresh_token": str, "expires_at": int, "client_id": str}
+# Cached keychain entry: {"accessToken", "expiresAt" (ms), ...} or {} if none found.
 _token_cache: dict[str, Any] = {}
 _token_lock = threading.Lock()
+_last_load: float = 0.0            # time.monotonic() of the last keychain read
+_rejected_token: str | None = None # access token Robinhood answered 401 to
+_warned_state: str = "ok"          # last state we logged a warning for
 
 
 def _load_token_from_keychain() -> dict[str, Any]:
@@ -46,70 +51,71 @@ def _load_token_from_keychain() -> dict[str, Any]:
             if "robinhood" in key.lower() and isinstance(val, dict):
                 return val
     except Exception as exc:
-        logger.warning("robinhood_mcp: could not read token from keychain: %s", exc)
+        logger.debug("robinhood_mcp: could not read token from keychain: %s", exc)
     return {}
 
 
+def _state_locked() -> str:
+    """Classify the cached token. Caller holds _token_lock."""
+    tok = _token_cache.get("accessToken")
+    if not tok:
+        return "missing"
+    if tok == _rejected_token:
+        return "rejected"
+    exp = _token_cache.get("expiresAt") or 0
+    if exp and exp - int(time.time() * 1000) < _EXPIRY_MARGIN_MS:
+        return "expired"
+    return "ok"
+
+
+def _refresh_cache_locked(force: bool = False) -> str:
+    """Re-read the keychain if needed and return the token state. Caller holds _token_lock."""
+    global _token_cache, _last_load, _warned_state
+    state = _state_locked()
+    now = time.monotonic()
+    if force or (state != "ok" and now - _last_load >= _RELOAD_INTERVAL_S) or not _last_load:
+        _token_cache = _load_token_from_keychain()
+        _last_load = now
+        state = _state_locked()
+    if state != _warned_state:
+        if state == "ok":
+            logger.info("robinhood_mcp: token is valid again — extra market data restored")
+        else:
+            logger.warning(
+                "robinhood_mcp: token %s — extra market data (indicators, ratings, financials) "
+                "unavailable. Reconnect the robinhood-trading connector in Claude Code.",
+                state,
+            )
+        _warned_state = state
+    return state
+
+
 def _get_access_token() -> str | None:
-    """Return a valid access token, refreshing if needed."""
-    global _token_cache
+    """Return the access token if it is usable, else None (no network calls)."""
     with _token_lock:
-        if not _token_cache:
-            _token_cache = _load_token_from_keychain()
-        if not _token_cache:
+        if _refresh_cache_locked() != "ok":
             return None
-        expires_at_ms = _token_cache.get("expiresAt", 0)
-        now_ms = int(time.time() * 1000)
-        # Refresh 5 minutes before expiry
-        if expires_at_ms and (expires_at_ms - now_ms) < 5 * 60 * 1000:
-            _refresh_token()
         return _token_cache.get("accessToken")
 
 
-def _refresh_token() -> None:
-    """Attempt to refresh the OAuth access token. Must be called while holding _token_lock."""
-    refresh = _token_cache.get("refreshToken")
-    client_id = _token_cache.get("clientId")
-    discovery = _token_cache.get("discoveryState", {})
-    token_endpoint = discovery.get("tokenEndpoint") if isinstance(discovery, dict) else None
-
-    if not (refresh and client_id and token_endpoint):
-        logger.warning("robinhood_mcp: missing refresh credentials, cannot refresh token")
-        return
-
-    parsed = urlparse(token_endpoint)
-    host = parsed.hostname or ""
-    if parsed.scheme != "https" or not any(host == h or host.endswith(f".{h}") for h in _ALLOWED_REFRESH_HOSTS):
-        logger.warning("robinhood_mcp: refusing refresh to untrusted endpoint: %s", parsed.netloc)
-        return
-
-    try:
-        resp = requests.post(
-            token_endpoint,
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh,
-                "client_id": client_id,
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
-        new_data = resp.json()
-        _token_cache["accessToken"] = new_data["access_token"]
-        if "refresh_token" in new_data:
-            _token_cache["refreshToken"] = new_data["refresh_token"]
-        expires_in = new_data.get("expires_in", 3600)
-        _token_cache["expiresAt"] = int(time.time() * 1000) + expires_in * 1000
-        logger.info("robinhood_mcp: token refreshed successfully")
-    except Exception as exc:
-        logger.warning("robinhood_mcp: token refresh failed: %s", type(exc).__name__)
+def token_status() -> dict[str, Any]:
+    """State of the borrowed token, for alerts: state is ok/expired/rejected/missing."""
+    with _token_lock:
+        state = _refresh_cache_locked()
+        exp = _token_cache.get("expiresAt") or 0
+    return {
+        "state": state,
+        "expires_at_ms": exp,
+        "hours_left": (exp - int(time.time() * 1000)) / 3_600_000 if exp else None,
+    }
 
 
 def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
     """Make a single MCP tools/call request and return the parsed result dict."""
+    global _rejected_token
     token = _get_access_token()
     if not token:
-        raise RuntimeError("No Robinhood MCP access token available")
+        raise RuntimeError("Robinhood MCP token unavailable (expired, rejected or missing)")
 
     payload = {
         "jsonrpc": "2.0",
@@ -132,14 +138,19 @@ def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
 
     resp = _post(token)
     if resp.status_code == 401:
-        # Token rejected — reload from keychain and retry once
-        logger.warning("robinhood_mcp: 401 on %s — reloading token from keychain", tool_name)
+        # Claude Code may have stored a newer token: re-read the keychain once.
         with _token_lock:
-            _token_cache.clear()
-        token = _get_access_token()
-        if not token:
-            raise RuntimeError("No Robinhood MCP access token available after reload")
-        resp = _post(token)
+            _rejected_token = token
+            state = _refresh_cache_locked(force=True)
+            new_token = _token_cache.get("accessToken") if state == "ok" else None
+        if not new_token:
+            raise RuntimeError("Robinhood MCP token rejected (401)")
+        resp = _post(new_token)
+        if resp.status_code == 401:
+            with _token_lock:
+                _rejected_token = new_token
+                _refresh_cache_locked()
+            raise RuntimeError("Robinhood MCP token rejected (401)")
     resp.raise_for_status()
 
     # Response is SSE: "event: message\ndata: {...}\n\n"
