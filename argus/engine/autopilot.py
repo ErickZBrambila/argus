@@ -15,6 +15,7 @@ from argus.agent.decision import DecisionEngine, TradeDecision
 from argus.agent.decision import get_ai_status as _get_ai_status
 from argus.agent.decision import get_model_info as _get_model_info
 from argus.broker.robinhood import CRYPTO_SYMBOLS, RobinhoodBroker
+from argus.broker.robinhood import auth_status as rh_auth_status
 from argus.config import get_settings
 from argus.dashboard import web as web_dashboard
 from argus.dashboard.terminal import NullTerminalDashboard, TerminalDashboard
@@ -105,9 +106,10 @@ class Autopilot:
         self._budget_alert_month: str = ""            # reset thresholds on new month
 
         # Reauth backoff state — prevents notification spam on repeated auth failures
-        self._reauth_fail_count: int = 0
-        self._reauth_next_allowed: datetime.datetime = datetime.datetime.now(datetime.timezone.utc)
-        self._reauth_notified: bool = False  # only send one alert until auth recovers
+        # Login retry/backoff lives in argus.broker.robinhood (shared by every caller);
+        # these only track which alerts were already sent during the current outage.
+        self._reauth_notified: bool = False
+        self._reauth_halt_notified: bool = False
         # Screener candidates: [{symbol, reason, category}] — refreshed daily at open
         self._screener_candidates: list[dict] = []
         self._screener_last_date: datetime.date = datetime.date.min
@@ -769,29 +771,36 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
         # Run once per scan. If the Robinhood token has expired, re-auth and alert.
         _first_live = next((a for a in self._accounts if not a.broker.paper), None)
         if _first_live and not _first_live.broker.session_alive():
-            _now = datetime.datetime.now(datetime.timezone.utc)
-            if _now < self._reauth_next_allowed:
-                return  # still in backoff window — skip scan silently
+            # reauth() is gated: it returns False immediately while another attempt
+            # is running, during backoff, or after retries are halted.
             ok = _first_live.broker.reauth()
             if not ok:
-                self._reauth_fail_count += 1
-                # Exponential backoff: 5m, 10m, 20m, 40m, capped at 60m
-                _backoff = min(60, 5 * (2 ** (self._reauth_fail_count - 1)))
-                self._reauth_next_allowed = _now + datetime.timedelta(minutes=_backoff)
-                if not self._reauth_notified:
+                _st = rh_auth_status()
+                if _st["halted"] and not self._reauth_halt_notified:
                     self._notifier.send(
-                        "Robinhood auth FAILED — trading halted",
-                        f"Session expired and re-login failed. Will retry in {_backoff}m. Restart Argus or check credentials.",
+                        "Robinhood login STOPPED — action needed",
+                        f"Login failed {_st['fail_count']} times, so Argus stopped retrying to avoid "
+                        "Robinhood rate limits. Trading is halted. Approve the login prompt in the "
+                        "Robinhood app, then run `make restart`.",
+                    )
+                    self._reauth_halt_notified = True
+                elif _st["fail_count"] > 0 and not self._reauth_notified:
+                    self._notifier.send(
+                        "Robinhood login failed — trading paused",
+                        "Robinhood probably wants a login approval. Open the Robinhood app and "
+                        f"approve it; Argus retries in {max(1, _st['retry_in_s'] // 60)}m.",
                     )
                     self._reauth_notified = True
-                logger.warning("Reauth failed (attempt %d) — backing off %dm", self._reauth_fail_count, _backoff)
                 return  # skip this scan entirely — no valid session
-            # Successful reauth: reset backoff state and brief pause
-            self._reauth_fail_count = 0
+            # Successful reauth: clear alert state and brief pause
             self._reauth_notified = False
-            self._reauth_next_allowed = datetime.datetime.now(datetime.timezone.utc)
+            self._reauth_halt_notified = False
             import time as _time
             _time.sleep(1.5)
+        elif self._reauth_notified or self._reauth_halt_notified:
+            # Session recovered elsewhere (e.g. keep-alive thread) — re-arm alerts.
+            self._reauth_notified = False
+            self._reauth_halt_notified = False
 
         # Always compute signals so the ticker and dashboard show live prices,
         # even outside market hours.  Trading only executes when the market is open.

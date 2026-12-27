@@ -10,6 +10,7 @@ import logging
 import pathlib
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -39,6 +40,53 @@ _VALID_INTERVALS = frozenset({"5minute", "10minute", "hour", "day", "week"})
 # in a process should call rh.login() — subsequent instances reuse the session.
 _rh_session_active: bool = False
 _keepalive_started: bool = False  # only one keep-alive thread per process
+
+# ── Login retry gate (shared by every caller in the process) ────────────────
+# A fresh Robinhood login needs approval in the phone app. Hammering the login
+# endpoint gets the approval check rate-limited (HTTP 429), after which even an
+# approved login fails. So: one attempt at a time, exponential backoff between
+# attempts, and a hard stop after _REAUTH_MAX_ATTEMPTS until Argus is restarted.
+_REAUTH_MAX_ATTEMPTS = 4             # attempt 1, then 5m, 10m, 20m → halt
+_reauth_lock = threading.Lock()
+_reauth_fail_count: int = 0
+_reauth_next_allowed: float = 0.0    # time.monotonic() deadline
+_reauth_halted: bool = False
+
+
+def auth_status() -> dict:
+    """Snapshot of the login retry gate, for alerts and the dashboard."""
+    return {
+        "session_active": _rh_session_active,
+        "fail_count": _reauth_fail_count,
+        "halted": _reauth_halted,
+        "retry_in_s": max(0, int(_reauth_next_allowed - time.monotonic())),
+    }
+
+
+def _record_login_failure() -> None:
+    global _reauth_fail_count, _reauth_next_allowed, _reauth_halted
+    _reauth_fail_count += 1
+    if _reauth_fail_count >= _REAUTH_MAX_ATTEMPTS:
+        _reauth_halted = True
+        logger.error(
+            "Robinhood login failed %d times — no more automatic retries. "
+            "Approve the login in the Robinhood app, then run `make restart`.",
+            _reauth_fail_count,
+        )
+        return
+    backoff_min = min(60, 5 * (2 ** (_reauth_fail_count - 1)))
+    _reauth_next_allowed = time.monotonic() + backoff_min * 60
+    logger.warning(
+        "Robinhood login failed (attempt %d/%d) — next try in %dm",
+        _reauth_fail_count, _REAUTH_MAX_ATTEMPTS, backoff_min,
+    )
+
+
+def _record_login_success() -> None:
+    global _reauth_fail_count, _reauth_next_allowed, _reauth_halted
+    _reauth_fail_count = 0
+    _reauth_next_allowed = 0.0
+    _reauth_halted = False
 
 
 @dataclass
@@ -71,7 +119,6 @@ class RobinhoodBroker:
         )
         self.paper = paper
         self.account_number = account_number or ""
-        self._logged_in = False
         self._paper_positions: dict[str, dict] = {}
         self._paper_equity = 10_000.0
         self._paper_lock = threading.Lock()
@@ -81,7 +128,9 @@ class RobinhoodBroker:
         self._paper_load()
 
         if not paper:
-            self._login()
+            # Non-fatal: if login fails, Argus still starts (dashboard up, alert
+            # sent) and the tick loop retries through the gated reauth().
+            self._gated_login(initial=True)
         else:
             # Login even in paper mode — Robinhood requires auth for crypto
             # historicals. Non-fatal: if credentials are missing, equity data
@@ -95,6 +144,49 @@ class RobinhoodBroker:
                 )
 
     # ── Auth ────────────────────────────────────────────────────────────────
+
+    @property
+    def _logged_in(self) -> bool:
+        # robin_stocks has one session per process, so login state is
+        # process-wide too — every broker instance sees the same answer.
+        return _rh_session_active
+
+    @_logged_in.setter
+    def _logged_in(self, value: bool) -> None:
+        global _rh_session_active
+        _rh_session_active = value
+
+    def _gated_login(self, initial: bool = False) -> bool:
+        """Attempt a login through the shared retry gate. Never raises.
+
+        Returns True if the session is live afterwards. Returns False without
+        touching Robinhood when another attempt is in flight, the backoff
+        window has not passed, or retries are halted.
+        """
+        if _rh_session_active and initial:
+            logger.info("Robinhood session reused (already logged in)")
+            return True
+        if _reauth_halted:
+            return False
+        if time.monotonic() < _reauth_next_allowed:
+            return False
+        if not _reauth_lock.acquire(blocking=False):
+            logger.info("Robinhood login already in progress — not starting another")
+            return False
+        try:
+            # Another thread may have logged in while we waited for the lock.
+            if _rh_session_active and initial:
+                return True
+            try:
+                self._login()
+            except Exception as exc:
+                logger.error("Robinhood login attempt failed: %s", exc)
+                _record_login_failure()
+                return False
+            _record_login_success()
+            return True
+        finally:
+            _reauth_lock.release()
 
     def _login(self) -> None:
         global _rh_session_active
@@ -187,9 +279,11 @@ class RobinhoodBroker:
         global _rh_session_active
         if self.paper:
             return True
+        # Cheap pre-checks so callers in backoff/halt don't log noise or touch Robinhood.
+        if _reauth_halted or time.monotonic() < _reauth_next_allowed or _reauth_lock.locked():
+            return False
         logger.warning("Robinhood session expired — re-authenticating")
         _rh_session_active = False
-        self._logged_in = False
         # Re-fetch MFA secret from keychain (it was cleared from memory after first login)
         try:
             from argus.secrets import get_secret
@@ -198,13 +292,10 @@ class RobinhoodBroker:
                 self._mfa_secret = SecretStr(mfa_raw)
         except Exception as exc:
             logger.debug("Could not re-fetch MFA secret: %s", exc)
-        try:
-            self._login()
+        ok = self._gated_login()
+        if ok:
             logger.info("Robinhood re-authentication successful")
-            return True
-        except Exception as exc:
-            logger.error("Robinhood re-authentication failed: %s", exc)
-            return False
+        return ok
 
     def _start_keepalive(self) -> None:
         """Ping Robinhood every 45 min to prevent session expiry."""
