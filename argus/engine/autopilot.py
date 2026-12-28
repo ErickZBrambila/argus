@@ -110,6 +110,9 @@ class Autopilot:
         # these only track which alerts were already sent during the current outage.
         self._reauth_notified: bool = False
         self._reauth_halt_notified: bool = False
+        # Detects the Mac sleeping (e.g. lid closed), which silently stalls scanning.
+        from argus.engine.sleep_detector import SleepDetector
+        self._sleep_detector = SleepDetector()
         # Borrowed Robinhood MCP token (extra market data): alert keys already sent.
         self._mcp_alerted: set[str] = set()
         # Screener candidates: [{symbol, reason, category}] — refreshed daily at open
@@ -526,6 +529,7 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
                         self._current_day = today
 
                     self._market_session = get_market_session()
+                    self._check_host_sleep()
                     self._check_force_close()
                     self._check_promotions()
                     self._poll_approvals()
@@ -767,6 +771,32 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
             self._tick_inner()
         finally:
             _tick_timer.__exit__(None, None, None)
+
+    # Sessions where a sleeping Mac costs trades; overnight sleep is only logged.
+    _SLEEP_ALERT_SESSIONS = frozenset({"premarket", "open"})
+
+    def _check_host_sleep(self) -> None:
+        """Log every detected Mac sleep; alert (rate-limited) during trading sessions."""
+        slept = self._sleep_detector.check()
+        if slept:
+            logger.warning(
+                "Mac was asleep for %.0f min — Argus missed scans (session=%s). "
+                "Keep the Mac awake: StayAwake menu bar app or `stayawake`.",
+                slept / 60, self._market_session,
+            )
+        if self._market_session not in self._SLEEP_ALERT_SESSIONS:
+            self._sleep_detector.discard()  # don't carry overnight sleep into a morning alert
+            return
+        if not self._sleep_detector.should_alert():
+            return
+        total_s, wakes = self._sleep_detector.mark_alerted()
+        self._notifier.send(
+            f"Mac was asleep {total_s / 60:.0f} min — Argus missed scans",
+            f"The Mac slept {total_s / 60:.0f} min in total"
+            + (f" across {wakes} wake-ups" if wakes > 1 else "")
+            + " during market hours, so Argus wasn't scanning. Usually the lid was closed. "
+            "Turn on Keep Awake in the StayAwake menu bar app (or run `stayawake`).",
+        )
 
     _MCP_EXPIRY_WARN_HOURS = 48
 
