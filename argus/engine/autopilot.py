@@ -94,10 +94,11 @@ class Autopilot:
         self._market_session: str = "closed"
         self._current_day: datetime.date = datetime.date.today()
 
-        # Signal debouncing state: symbol -> last evaluated SignalResult
-        self._last_evaluated_signals: dict[str, SignalResult] = {}
-        # Decisions cache: symbol -> last TradeDecision (to reuse if signal hasn't changed)
-        self._last_decisions: dict[str, TradeDecision] = {}
+        # Signal debouncing + decision reuse, keyed per account: (account, symbol, holding).
+        # A decision depends on that account's positions and equity, so one account must
+        # never reuse another's; a change in holding forces a fresh decision.
+        self._last_evaluated_signals: dict[tuple[str, str, bool], SignalResult] = {}
+        self._last_decisions: dict[tuple[str, str, bool], TradeDecision] = {}
         self._last_signal_map: dict[str, SignalResult] = {}
 
         # API budget / billing alert state
@@ -1021,9 +1022,9 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
 
         self._update_dashboard(trading=True)
 
-    def _should_decide(self, sig: SignalResult) -> bool:
+    def _should_decide(self, sig: SignalResult, key: tuple[str, str, bool]) -> bool:
         """Signal debouncing: skip AI decision if technicals haven't shifted significantly."""
-        last = self._last_evaluated_signals.get(sig.symbol)
+        last = self._last_evaluated_signals.get(key)
         if last is None:
             return True
 
@@ -1152,8 +1153,9 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
                     continue
 
                 # DEBOUNCING CHECK
-                if not self._should_decide(sig) and symbol in self._last_decisions:
-                    decision = self._last_decisions[symbol]
+                _cache_key = (acct.label, symbol, symbol in open_positions)
+                if not self._should_decide(sig, _cache_key) and _cache_key in self._last_decisions:
+                    decision = self._last_decisions[_cache_key]
                     logger.debug("[%s][%s] Signal stable; reusing last AI decision", acct.label, symbol)
                 else:
                     decision = self._decision.decide(
@@ -1167,11 +1169,11 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
                     # Don't cache flawed decisions — a model error (e.g. billing
                     # outage) would otherwise be replayed until the signal shifts
                     if decision.is_error or decision.partial_error:
-                        self._last_evaluated_signals.pop(symbol, None)
-                        self._last_decisions.pop(symbol, None)
+                        self._last_evaluated_signals.pop(_cache_key, None)
+                        self._last_decisions.pop(_cache_key, None)
                     else:
-                        self._last_evaluated_signals[symbol] = sig
-                        self._last_decisions[symbol] = decision
+                        self._last_evaluated_signals[_cache_key] = sig
+                        self._last_decisions[_cache_key] = decision
 
                     try:
                         from argus.metrics import decisions_total
@@ -1299,7 +1301,10 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
                     self._route_buy(acct, symbol, buy_amount, decision, sig, signal_obj=sig)
                     open_positions = acct.broker.get_open_positions()
 
-                elif decision.action == "SELL" and symbol in open_positions:
+                elif decision.action == "SELL" and symbol not in open_positions:
+                    logger.debug("[%s][%s] SELL ignored — not held in this account", acct.label, symbol)
+
+                elif decision.action == "SELL":
                     # Never sell positions argus didn't open (pre-existing / recurring investments)
                     card = self._flashcards.get_open_card_for_symbol(symbol, acct.label)
                     if not card:
