@@ -62,6 +62,18 @@ _SELL_BY_FORCE_DAYS = 1
 _STOP_LOSS_REENTRY_DAYS = 7
 
 
+# Robinhood reserves a price collar (preset_percent_limit 0.05) on market-style
+# fractional buys and rejects orders whose quantity × price × 1.05 exceeds buying
+# power ("You can only purchase N shares"). Leave room for the collar plus 1%.
+_BUY_COLLAR = 1.05
+_BUY_HEADROOM = 0.99
+
+
+def max_buy_amount(buying_power: float) -> float:
+    """Largest dollar buy Robinhood will accept for the given buying power."""
+    return max(0.0, buying_power) / _BUY_COLLAR * _BUY_HEADROOM
+
+
 @dataclass
 class AccountContext:
     label: str                    # "agentic" | "default"
@@ -1290,7 +1302,7 @@ Be concise. findings and risks: 2–4 items each. No text outside the JSON."""
                         continue
                     # Cap at actual buying power — equity includes unsettled/position value
                     buying_power = acct.broker.get_buying_power()
-                    buy_amount = min(risk_check.dollar_amount, buying_power * 0.99)
+                    buy_amount = min(risk_check.dollar_amount, max_buy_amount(buying_power))
                     if buy_amount < risk_check.dollar_amount:
                         logger.debug("[%s][%s] Position sized down to $%.0f (buying power $%.0f)",
                                      acct.label, symbol, buy_amount, buying_power)
