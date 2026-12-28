@@ -351,3 +351,30 @@ def get_realized_pnl(account_number: str, span: str = "3month") -> dict[str, Any
         "total_rate": float(data.get("total_rate_of_return", 0) or 0),
         "window": data.get("window", span),
     }
+
+
+_popular_list_ids: dict[str, str] = {}   # display name (lowercase) -> list id
+
+
+def get_popular_list_symbols(display_name: str) -> list[str]:
+    """Symbols in one of Robinhood's curated lists (e.g. "Daily movers", "100 most popular").
+
+    Replaces robin_stocks' market-tag helpers (midlands/tags), which Robinhood
+    retired in Nov 2026 (HTTP 404).
+    """
+    key = display_name.strip().lower()
+    if key not in _popular_list_ids:
+        lists = _call_tool("get_popular_watchlists", {}).get("data", {}).get("lists", [])
+        for lst in lists:
+            name, list_id = (lst.get("display_name") or "").strip().lower(), lst.get("id")
+            if name and list_id:
+                _popular_list_ids[name] = list_id
+    list_id = _popular_list_ids.get(key)
+    if not list_id:
+        raise RuntimeError(f"Robinhood list not found: {display_name!r}")
+    items = _call_tool("get_watchlist_items", {"list_id": list_id}).get("data", {}).get("items", [])
+    return [
+        (it.get("symbol") or "").strip().upper()
+        for it in items
+        if it.get("object_type") == "instrument" and it.get("symbol")
+    ]

@@ -554,10 +554,10 @@ class RobinhoodBroker:
             logger.debug("Screener SP500 movers failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_popular_list_symbols
 
             # Top 20 overall movers on Robinhood
-            top_movers = rh.markets.get_top_movers(info="symbol") or []
+            top_movers = get_popular_list_symbols("Daily movers")
             for sym in top_movers[:20]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
@@ -571,10 +571,10 @@ class RobinhoodBroker:
             logger.debug("Screener top movers failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_popular_list_symbols
 
             # Robinhood's 100 most popular stocks (community sentiment)
-            popular = rh.markets.get_top_100(info="symbol") or []
+            popular = get_popular_list_symbols("100 most popular")
             for sym in popular[:40]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
@@ -588,12 +588,10 @@ class RobinhoodBroker:
             logger.debug("Screener top-100 popular failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_earnings_upcoming
 
-            # Upcoming earnings catalyst stocks
-            earnings_syms = rh.markets.get_all_stocks_from_market_tag(
-                "upcoming-earnings", info="symbol"
-            ) or []
+            # Upcoming earnings catalyst stocks (next 10 days, high market cap)
+            earnings_syms = [e["symbol"] for e in get_earnings_upcoming(10)]
             for sym in earnings_syms[:30]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
