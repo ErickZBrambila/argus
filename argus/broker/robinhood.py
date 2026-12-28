@@ -10,9 +10,9 @@ import logging
 import pathlib
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Optional
 
 import pyotp
 from pydantic import SecretStr
@@ -41,6 +41,53 @@ _VALID_INTERVALS = frozenset({"5minute", "10minute", "hour", "day", "week"})
 _rh_session_active: bool = False
 _keepalive_started: bool = False  # only one keep-alive thread per process
 
+# ── Login retry gate (shared by every caller in the process) ────────────────
+# A fresh Robinhood login needs approval in the phone app. Hammering the login
+# endpoint gets the approval check rate-limited (HTTP 429), after which even an
+# approved login fails. So: one attempt at a time, exponential backoff between
+# attempts, and a hard stop after _REAUTH_MAX_ATTEMPTS until Argus is restarted.
+_REAUTH_MAX_ATTEMPTS = 4             # attempt 1, then 5m, 10m, 20m → halt
+_reauth_lock = threading.Lock()
+_reauth_fail_count: int = 0
+_reauth_next_allowed: float = 0.0    # time.monotonic() deadline
+_reauth_halted: bool = False
+
+
+def auth_status() -> dict:
+    """Snapshot of the login retry gate, for alerts and the dashboard."""
+    return {
+        "session_active": _rh_session_active,
+        "fail_count": _reauth_fail_count,
+        "halted": _reauth_halted,
+        "retry_in_s": max(0, int(_reauth_next_allowed - time.monotonic())),
+    }
+
+
+def _record_login_failure() -> None:
+    global _reauth_fail_count, _reauth_next_allowed, _reauth_halted
+    _reauth_fail_count += 1
+    if _reauth_fail_count >= _REAUTH_MAX_ATTEMPTS:
+        _reauth_halted = True
+        logger.error(
+            "Robinhood login failed %d times — no more automatic retries. "
+            "Approve the login in the Robinhood app, then run `make restart`.",
+            _reauth_fail_count,
+        )
+        return
+    backoff_min = min(60, 5 * (2 ** (_reauth_fail_count - 1)))
+    _reauth_next_allowed = time.monotonic() + backoff_min * 60
+    logger.warning(
+        "Robinhood login failed (attempt %d/%d) — next try in %dm",
+        _reauth_fail_count, _REAUTH_MAX_ATTEMPTS, backoff_min,
+    )
+
+
+def _record_login_success() -> None:
+    global _reauth_fail_count, _reauth_next_allowed, _reauth_halted
+    _reauth_fail_count = 0
+    _reauth_next_allowed = 0.0
+    _reauth_halted = False
+
 
 @dataclass
 class OrderResult:
@@ -65,14 +112,13 @@ class RobinhoodBroker:
     ) -> None:
         self.username = username
         self._password = password if isinstance(password, SecretStr) else SecretStr(password)
-        self._mfa_secret: Optional[SecretStr] = (
+        self._mfa_secret: SecretStr | None = (
             (mfa_secret if isinstance(mfa_secret, SecretStr) else SecretStr(mfa_secret))
             if mfa_secret
             else None
         )
         self.paper = paper
         self.account_number = account_number or ""
-        self._logged_in = False
         self._paper_positions: dict[str, dict] = {}
         self._paper_equity = 10_000.0
         self._paper_lock = threading.Lock()
@@ -82,7 +128,9 @@ class RobinhoodBroker:
         self._paper_load()
 
         if not paper:
-            self._login()
+            # Non-fatal: if login fails, Argus still starts (dashboard up, alert
+            # sent) and the tick loop retries through the gated reauth().
+            self._gated_login(initial=True)
         else:
             # Login even in paper mode — Robinhood requires auth for crypto
             # historicals. Non-fatal: if credentials are missing, equity data
@@ -97,6 +145,49 @@ class RobinhoodBroker:
 
     # ── Auth ────────────────────────────────────────────────────────────────
 
+    @property
+    def _logged_in(self) -> bool:
+        # robin_stocks has one session per process, so login state is
+        # process-wide too — every broker instance sees the same answer.
+        return _rh_session_active
+
+    @_logged_in.setter
+    def _logged_in(self, value: bool) -> None:
+        global _rh_session_active
+        _rh_session_active = value
+
+    def _gated_login(self, initial: bool = False) -> bool:
+        """Attempt a login through the shared retry gate. Never raises.
+
+        Returns True if the session is live afterwards. Returns False without
+        touching Robinhood when another attempt is in flight, the backoff
+        window has not passed, or retries are halted.
+        """
+        if _rh_session_active and initial:
+            logger.info("Robinhood session reused (already logged in)")
+            return True
+        if _reauth_halted:
+            return False
+        if time.monotonic() < _reauth_next_allowed:
+            return False
+        if not _reauth_lock.acquire(blocking=False):
+            logger.info("Robinhood login already in progress — not starting another")
+            return False
+        try:
+            # Another thread may have logged in while we waited for the lock.
+            if _rh_session_active and initial:
+                return True
+            try:
+                self._login()
+            except Exception as exc:
+                logger.error("Robinhood login attempt failed: %s", exc)
+                _record_login_failure()
+                return False
+            _record_login_success()
+            return True
+        finally:
+            _reauth_lock.release()
+
     def _login(self) -> None:
         global _rh_session_active
         # robin_stocks has a single global session — only login once per process.
@@ -108,18 +199,36 @@ class RobinhoodBroker:
             return
         try:
             import robin_stocks.robinhood as rh
+            import robin_stocks.robinhood.authentication as _rh_auth
 
-            mfa_code: Optional[str] = None
+            # robin_stocks raises TimeoutError("...Assuming login approved...") when the
+            # workflow-status confirmation step times out, even though the user DID approve
+            # in the app. Patch _validate_sherrif_id to swallow that TimeoutError so the
+            # outer rh.login() proceeds to re-attempt the POST with the approved session.
+            _orig_validate = _rh_auth._validate_sherrif_id
+
+            def _patched_validate(device_token, workflow_id):
+                try:
+                    _orig_validate(device_token, workflow_id)
+                except TimeoutError as _te:
+                    logger.info("Device approval timeout (%s) — assuming approved, continuing login", _te)
+
+            _rh_auth._validate_sherrif_id = _patched_validate
+
+            mfa_code: str | None = None
             if self._mfa_secret:
                 mfa_code = pyotp.TOTP(self._mfa_secret.get_secret_value()).now()
                 self._mfa_secret = None    # clear from memory immediately
 
-            rh.login(
-                self.username,
-                self._password.get_secret_value(),
-                mfa_code=mfa_code,
-                store_session=True,
-            )
+            try:
+                rh.login(
+                    self.username,
+                    self._password.get_secret_value(),
+                    mfa_code=mfa_code,
+                    store_session=True,
+                )
+            finally:
+                _rh_auth._validate_sherrif_id = _orig_validate  # always restore
             # rh.login() can fail silently (prints a message, returns None) especially
             # during the device-approval challenge flow. Verify the session is live by
             # checking the Authorization header on the shared session object.
@@ -170,9 +279,11 @@ class RobinhoodBroker:
         global _rh_session_active
         if self.paper:
             return True
+        # Cheap pre-checks so callers in backoff/halt don't log noise or touch Robinhood.
+        if _reauth_halted or time.monotonic() < _reauth_next_allowed or _reauth_lock.locked():
+            return False
         logger.warning("Robinhood session expired — re-authenticating")
         _rh_session_active = False
-        self._logged_in = False
         # Re-fetch MFA secret from keychain (it was cleared from memory after first login)
         try:
             from argus.secrets import get_secret
@@ -181,13 +292,10 @@ class RobinhoodBroker:
                 self._mfa_secret = SecretStr(mfa_raw)
         except Exception as exc:
             logger.debug("Could not re-fetch MFA secret: %s", exc)
-        try:
-            self._login()
+        ok = self._gated_login()
+        if ok:
             logger.info("Robinhood re-authentication successful")
-            return True
-        except Exception as exc:
-            logger.error("Robinhood re-authentication failed: %s", exc)
-            return False
+        return ok
 
     def _start_keepalive(self) -> None:
         """Ping Robinhood every 45 min to prevent session expiry."""
@@ -198,6 +306,7 @@ class RobinhoodBroker:
 
         def _loop() -> None:
             import time
+
             import robin_stocks.robinhood as rh
             while True:
                 time.sleep(45 * 60)
@@ -304,32 +413,51 @@ class RobinhoodBroker:
         Crypto is not account-scoped in Robinhood — call this once per process,
         not once per account, to avoid double-counting.
 
-        Returns: {"total_usd": float, "positions": [{"symbol", "qty", "price", "value"}]}
+        Returns: {"total_usd": float, "total_cost": float, "positions": [{"symbol", "qty", "price", "value", "cost"}]}
         """
         if not self._logged_in:
-            return {"total_usd": 0.0, "positions": []}
+            return {"total_usd": 0.0, "total_cost": 0.0, "positions": []}
         try:
             import robin_stocks.robinhood as rh
             holdings = rh.crypto.get_crypto_positions() or []
+
+            # Try MCP for authoritative cost bases; fall back to robin_stocks fields
+            mcp_costs: dict[str, float] = {}
+            if self.account_number:
+                try:
+                    from argus.broker.robinhood_mcp import get_crypto_cost_basis as _gcb
+                    mcp_costs = _gcb(self.account_number)
+                except Exception as _mcp_exc:
+                    logger.debug("MCP crypto cost basis unavailable: %s", _mcp_exc)
+
             breakdown = []
             total = 0.0
+            total_cost = 0.0
             for item in holdings:
                 sym = item.get("currency", {}).get("code", "")
                 qty = float(item.get("quantity", 0))
                 if not sym or qty < 1e-8:
                     continue
+                # MCP cost basis is most accurate; fall back through robin_stocks fields
+                cost = mcp_costs.get(sym.upper(), 0.0)
+                if cost == 0:
+                    cb = item.get("cost_bases", [{}])[0]
+                    cost = float(cb.get("direct_cost_basis", 0) or 0)
+                if cost == 0:
+                    tax_lots = item.get("tax_lot_cost_bases", [{}])
+                    cost = float(tax_lots[0].get("clearing_book_cost_basis", 0)) if tax_lots else 0.0
                 try:
                     price = self._live_get_price(sym)
                 except Exception:
-                    cost = float(item.get("cost_bases", [{}])[0].get("direct_cost_basis", 0))
                     price = cost / qty if qty else 0.0
                 value = price * qty
                 total += value
-                breakdown.append({"symbol": sym, "qty": qty, "price": price, "value": value})
-            return {"total_usd": round(total, 2), "positions": breakdown}
+                total_cost += cost
+                breakdown.append({"symbol": sym, "qty": qty, "price": price, "value": value, "cost": cost})
+            return {"total_usd": round(total, 2), "total_cost": round(total_cost, 2), "positions": breakdown}
         except Exception as exc:
             logger.warning("Could not fetch crypto equity: %s", exc)
-            return {"total_usd": 0.0, "positions": []}
+            return {"total_usd": 0.0, "total_cost": 0.0, "positions": []}
 
     def _live_equity(self) -> float:
         import robin_stocks.robinhood as rh
@@ -389,7 +517,7 @@ class RobinhoodBroker:
             try:
                 sym_data = rh.stocks.get_instrument_by_url(instrument_url, info="symbol")
                 sym = (sym_data or "").strip().upper()
-            except Exception:
+            except Exception:  # noqa: S112
                 continue
             if sym:
                 result[sym] = {"qty": qty, "avg_price": avg}
@@ -426,10 +554,10 @@ class RobinhoodBroker:
             logger.debug("Screener SP500 movers failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_popular_list_symbols
 
             # Top 20 overall movers on Robinhood
-            top_movers = rh.markets.get_top_movers(info="symbol") or []
+            top_movers = get_popular_list_symbols("Daily movers")
             for sym in top_movers[:20]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
@@ -443,10 +571,10 @@ class RobinhoodBroker:
             logger.debug("Screener top movers failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_popular_list_symbols
 
             # Robinhood's 100 most popular stocks (community sentiment)
-            popular = rh.markets.get_top_100(info="symbol") or []
+            popular = get_popular_list_symbols("100 most popular")
             for sym in popular[:40]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
@@ -460,12 +588,10 @@ class RobinhoodBroker:
             logger.debug("Screener top-100 popular failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
+            from argus.broker.robinhood_mcp import get_earnings_upcoming
 
-            # Upcoming earnings catalyst stocks
-            earnings_syms = rh.markets.get_all_stocks_from_market_tag(
-                "upcoming-earnings", info="symbol"
-            ) or []
+            # Upcoming earnings catalyst stocks (next 10 days, high market cap)
+            earnings_syms = [e["symbol"] for e in get_earnings_upcoming(10)]
             for sym in earnings_syms[:30]:
                 sym = (sym or "").strip().upper()
                 if sym and _SYMBOL_RE.fullmatch(sym) and sym not in seen:
@@ -479,12 +605,13 @@ class RobinhoodBroker:
             logger.debug("Screener upcoming-earnings tag failed: %s", exc)
 
         try:
-            import robin_stocks.robinhood as rh
             import datetime as _dt
+
+            import robin_stocks.robinhood as rh
 
             # Per-symbol earnings check for movers already in result
             today = _dt.date.today()
-            for item in list(result):
+            for item in result:
                 sym = item["symbol"]
                 if item["category"] == "earnings":
                     continue
@@ -533,7 +660,8 @@ class RobinhoodBroker:
                 # RemoteDisconnected happens right after a session reauth — retry once
                 _is_disconnect = "RemoteDisconnected" in type(exc).__name__ or "RemoteDisconnected" in str(exc)
                 if _is_disconnect:
-                    import time as _t; _t.sleep(1.5)
+                    import time as _t
+                    _t.sleep(1.5)
                     try:
                         if symbol in CRYPTO_SYMBOLS:
                             data = rh.crypto.get_crypto_historicals(symbol, interval=interval, span=span)
@@ -557,8 +685,9 @@ class RobinhoodBroker:
     def _yf_crypto_historicals(self, symbol: str, span: str) -> list[dict]:
         """Fetch crypto OHLCV from Yahoo Finance — no Robinhood auth needed."""
         try:
-            import yfinance as yf
             import datetime as _dt
+
+            import yfinance as yf
             _span_days = {
                 'day': 7, 'week': 35, 'month': 35, '3month': 95,
                 'year': 370, '5year': 1830,
@@ -668,8 +797,9 @@ class RobinhoodBroker:
 
     def _poll_until_filled(self, order_id: str, is_crypto: bool, timeout: float = 30.0) -> dict:
         """Poll order status until filled, cancelled, or timeout. Returns last order dict."""
-        import robin_stocks.robinhood as rh
         import time
+
+        import robin_stocks.robinhood as rh
 
         last_known: dict = {}
         deadline = time.monotonic() + timeout

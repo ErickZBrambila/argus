@@ -73,6 +73,14 @@ class RiskManager:
         if self._session_entry_equity <= 0:
             return False
 
+        # If equity reads as zero it almost certainly means an auth/fetch failure,
+        # not an actual wipeout — skip the check rather than fire a false kill switch.
+        if current_equity <= 0 and current_crypto_equity <= 0:
+            logger.warning(
+                "check_drawdown skipped — equity read as zero (likely auth failure, not real loss)"
+            )
+            return False
+
         combined_baseline = self._session_entry_equity + self._crypto_session_equity
         combined_current = current_equity + current_crypto_equity
         combined_drawdown = (combined_current - combined_baseline) / combined_baseline
