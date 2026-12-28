@@ -2,32 +2,40 @@ name: Claude Code Review
 
 on:
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, synchronize, ready_for_review, reopened]
 
 jobs:
   review:
     runs-on: ubuntu-latest
-    continue-on-error: true
+    continue-on-error: true   # advisory only — never blocks merging
     permissions:
       contents: read
       pull-requests: write
+      id-token: write
 
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - uses: anthropic/claude-code-action@v1
+      - uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Built-in token: comments post as github-actions, no Claude GitHub App needed.
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          direct_prompt: |
-            Review this pull request for Argus — an AI trading agent that connects to Robinhood.
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request for Argus — an AI trading agent that places real-money orders on Robinhood.
 
             Focus on:
             1. **Security**: credential leaks, injection risks, unsafe eval/exec, unvalidated external data, API key exposure
-            2. **Trading safety**: any logic that could cause unintended real-money orders, bypass the paper-trade flag, skip stop-losses, or ignore the kill switch
-            3. **EDGAR/yfinance correctness**: rate limit compliance, correct field names, parser edge cases
-            4. **Correctness bugs**: off-by-one, None handling, race conditions in the thread pool
+            2. **Trading safety**: any logic that could cause unintended real-money orders, bypass the paper-trade flag, skip stop-losses, ignore the kill switch, or mis-size orders against buying power
+            3. **Data correctness**: Robinhood/MCP/yfinance field names, rate limits, parser edge cases
+            4. **Correctness bugs**: off-by-one, None handling, race conditions in threads
 
-            Be concise — 3–8 findings max. Skip style nits. Flag anything that could touch real money with HIGH RISK.
+            Be concise — 3–8 findings max. Skip style nits. Flag anything that could touch real money as HIGH RISK.
+            Use inline comments for specific lines and one top-level `gh pr comment` for the summary.
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
