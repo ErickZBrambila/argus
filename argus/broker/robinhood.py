@@ -89,6 +89,31 @@ def _record_login_success() -> None:
     _reauth_halted = False
 
 
+def spendable_buying_power(profile: dict) -> float:
+    """Real spendable cash for an account profile from /accounts/{number}/.
+
+    On margin-type accounts the top-level "buying_power" can be far above what
+    Robinhood will let you spend (Dec 2026: $7,363.90 reported vs $1,224.72 cash,
+    margin_limit 0), so every buy was rejected ("You can only purchase N shares").
+    margin_balances.overnight_buying_power / day_trade_buying_power are the real
+    limits; take the smallest figure available.
+    """
+    def _num(v) -> float | None:
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    candidates = [_num(profile.get("buying_power"))]
+    mb = profile.get("margin_balances")
+    if isinstance(mb, dict):
+        candidates += [_num(mb.get("overnight_buying_power")), _num(mb.get("day_trade_buying_power"))]
+    values = [v for v in candidates if v is not None]
+    if not values:
+        values = [_num(profile.get("cash_available_for_withdrawal")) or 0.0]
+    return max(0.0, min(values))
+
+
 @dataclass
 class OrderResult:
     order_id: str
@@ -476,10 +501,11 @@ class RobinhoodBroker:
             import robin_stocks.robinhood as rh
             acct = self.account_number or None
             profile = rh.profiles.load_account_profile(account_number=acct)
-            bp = profile.get("buying_power") or profile.get("cash_available_for_withdrawal") or 0
-            return float(bp)
-        except Exception:
-            return self._live_equity()
+            return spendable_buying_power(profile)
+        except Exception as exc:
+            # Never fall back to equity: it includes positions and would over-size buys.
+            logger.warning("Could not read buying power (%s) — treating as $0", exc)
+            return 0.0
 
     def _paper_position_value_unsafe(self) -> float:
         """Return total market value of all open positions. Must be called with _paper_lock held."""
@@ -846,7 +872,9 @@ class RobinhoodBroker:
 
             # Detect error responses — any response without an 'id' is a rejection
             if isinstance(order, dict) and "id" not in order:
-                raise RuntimeError(f"Robinhood rejected BUY {symbol}: {order}")
+                raise RuntimeError(
+                    f"Robinhood rejected BUY {symbol} qty={qty:.6f} (~${qty * price:,.2f} @ ${price:,.2f}): {order}"
+                )
 
             order_id = order.get("id", str(uuid.uuid4()))
             if order.get("state") not in self._FILL_STATES:
